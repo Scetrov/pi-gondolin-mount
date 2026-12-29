@@ -571,7 +571,10 @@ export default function (pi: ExtensionAPI) {
 		try {
 			created = await bootVm();
 		} catch (error) {
-			if (preferredVmm === "qemu" || preferredVmm === "firecracker") throw error;
+			// An explicit GONDOLIN_VMM choice is honoured, and a failure that already came
+			// from QEMU (Gondolin's own fallback) would just repeat on a second attempt.
+			if (preferredVmm) throw error;
+			if (/qemu/i.test(String(error))) throw error;
 			ctx?.ui.notify(`Gondolin startup failed; retrying with QEMU: ${error}`, "warning");
 			try {
 				created = await bootVm("qemu");
