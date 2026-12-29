@@ -37,6 +37,8 @@ pi --model opus                     # pass pi options
 
 The current working directory is mounted at `/workspace` inside the VM. File changes under `/workspace` write through to the host; other guest filesystem changes are isolated to the VM and lost when the session ends.
 
+Gondolin uses krun by default where supported. With automatic backend selection or `GONDOLIN_VMM=krun`, a startup failure triggers one retry with QEMU (which must be installed), using the same guest image and mounts. Explicit selections of `qemu` or `firecracker` are not retried. The extension does not switch backends after startup.
+
 ## Additional mounts
 
 Create a `pi-gondolin-mount-config.yml` in your project directory to grant the VM access to directories outside the project. This file follows a docker-compose like syntax for mapping host directories to the VM. `<host-dir>:<guest-dir>:<privileges>`. 

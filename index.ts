@@ -528,24 +528,60 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
-		// Build mounts object: workspace (masked) + additional directories
-		const mounts: Record<string, VirtualProvider> = {
-			[GUEST_WORKSPACE]: new ShadowProvider(new RealFSProvider(localCwd), {
-				shouldShadow: createShadowPathPredicate(MASKED_GUEST_FILES),
-			}),
-		};
-		for (const mount of additionalMounts) {
-			const provider = new RealFSProvider(mount.hostPath);
-			mounts[mount.guestPath] = mount.mode === "ro" ? new ReadonlyProvider(provider) : provider;
+		async function bootVm(vmm?: "qemu"): Promise<VM> {
+			// Give each attempt fresh providers with the same image and mount restrictions.
+			const mounts: Record<string, VirtualProvider> = {
+				[GUEST_WORKSPACE]: new ShadowProvider(new RealFSProvider(localCwd), {
+					shouldShadow: createShadowPathPredicate(MASKED_GUEST_FILES),
+				}),
+			};
+			for (const mount of loadedMounts) {
+				const provider = new RealFSProvider(mount.hostPath);
+				mounts[mount.guestPath] = mount.mode === "ro" ? new ReadonlyProvider(provider) : provider;
+			}
+
+			const created = await VM.create({
+				sessionLabel: `pi ${path.basename(localCwd)}`,
+				vfs: { mounts },
+				sandbox: {
+					...(activeImagePath ? { imagePath: activeImagePath } : {}),
+					...(vmm ? { vmm } : {}),
+				},
+			});
+			try {
+				// VM.create only configures the VM; the first command triggers boot.
+				const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
+				if (bashProbe.exitCode !== 0) {
+					throw new Error(`Guest shell probe failed (exit ${bashProbe.exitCode}): ${bashProbe.stderr.trim()}`);
+				}
+				shellPath = bashProbe.stdout.trim() || "/bin/sh";
+				return created;
+			} catch (error) {
+				try {
+					await created.close();
+				} catch (closeError) {
+					ctx?.ui.notify(`Gondolin failed to close after startup error: ${closeError}`, "warning");
+				}
+				throw error;
+			}
 		}
 
-		const created = await VM.create({
-			sessionLabel: `pi ${path.basename(localCwd)}`,
-			vfs: { mounts },
-			...(activeImagePath ? { sandbox: { imagePath: activeImagePath } } : {}),
-		});
-		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
-		shellPath = bashProbe.stdout.trim() || "/bin/sh";
+		const preferredVmm = process.env.GONDOLIN_VMM?.trim().toLowerCase();
+		let created: VM;
+		try {
+			created = await bootVm();
+		} catch (error) {
+			if (preferredVmm === "qemu" || preferredVmm === "firecracker") throw error;
+			ctx?.ui.notify(`Gondolin startup failed; retrying with QEMU: ${error}`, "warning");
+			try {
+				created = await bootVm("qemu");
+			} catch (qemuError) {
+				throw new AggregateError(
+					[error, qemuError],
+					`Gondolin startup failed: ${error}. QEMU fallback failed: ${qemuError}`,
+				);
+			}
+		}
 		vm = created;
 		ctx?.ui.setStatus(
 			"gondolin",
