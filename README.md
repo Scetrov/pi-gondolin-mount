@@ -10,7 +10,7 @@ I found myself working on a project where I needed to copy a large number of fil
 
 **Requirements:**
 - Node.js >= 22.19.0 (for Gondolin and the tested pi version)
-- QEMU (`sudo pacman -S qemu` on Arch, `sudo apt install qemu-utils qemu-system-x86` on Debian)
+- A supported backend: krun, QEMU (`sudo pacman -S qemu` on Arch, `sudo apt install qemu-utils qemu-system-x86` on Debian), or Firecracker on Linux
 
 ### Global install (recommended)
 
@@ -37,11 +37,13 @@ pi --model opus                     # pass pi options
 
 The current working directory is mounted at `/workspace` inside the VM. File changes under `/workspace` write through to the host; other guest filesystem changes are isolated to the VM and lost when the session ends.
 
-Gondolin uses krun by default where supported. If automatic selection fails on a backend other than QEMU, interactive pi offers one **Retry with QEMU for this session** choice using the same guest image and mounts. Declining or dismissing it stops sandbox startup for that session. Explicit `GONDOLIN_VMM` choices are never retried, and the extension does not switch backends after startup.
+Gondolin uses krun by default where supported. If sandbox startup fails, interactive pi offers a recovery menu:
 
-Non-interactive pi prints the startup error to stderr and exits nonzero without retrying. To select QEMU up front, prefix your pi command with `GONDOLIN_VMM=qemu` (QEMU must be installed).
+- **Rebuild Virtual Machine** — for a supported image, use its original build configuration with Gondolin 0.15.0, verify the new assets, and boot-test them before replacing the old image. A rebuild requires the host's Gondolin build prerequisites and may take several minutes. Supply the original host build directory when prompted for relative inputs, and rebuild only from a configuration and inputs you trust. On Linux, a dedicated custom image directory is replaced at the same path. Rebuilding the shared default updates its cache reference for the matching architecture, affecting other projects that use that default. The previous cached object is retained because other sessions or checkpoints may still use it by ID.
+- **Switch to QEMU** or **Switch to Firecracker** — retry with the same image and mounts for this session only, even if `GONDOLIN_VMM` explicitly selected the failed backend. Choices are shown only when the appropriate binary can run. Firecracker additionally requires a Linux host with accessible `/dev/kvm` and a same-architecture guest image with vsock support. Passing these checks does not guarantee a successful boot.
+- **Quit** — exit pi without starting an unsandboxed session. Dismissing the menu also quits.
 
-If the error identifies an older x86-64 image with a raw krun kernel, pi shows commands to rebuild and verify that image with Gondolin 0.15.0 in a new directory. Run them from the original build context if the configuration uses relative paths. Then set `image:` in `pi-gondolin-mount-config.yml`, or set `GONDOLIN_GUEST_DIR` if there is no `image:` override, to the new asset directory before restarting pi. Retrying with QEMU does not change the image.
+Non-interactive pi prints the startup error to stderr and exits nonzero without rebuilding or switching. To select a backend up front, prefix your pi command with `GONDOLIN_VMM=qemu` or `GONDOLIN_VMM=firecracker`. After startup, `/gondolin` shows the backend and image actually in use.
 
 ## Additional mounts
 

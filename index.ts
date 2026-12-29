@@ -23,7 +23,9 @@ import { writeSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { ReadonlyProvider, RealFSProvider, ShadowProvider, createShadowPathPredicate, loadAssetManifest, VirtualProvider, VM } from "@earendil-works/gondolin";
+import { ReadonlyProvider, RealFSProvider, ShadowProvider, createShadowPathPredicate, loadAssetManifest, type AssetManifest, VirtualProvider, VM } from "@earendil-works/gondolin";
+import { getRebuildTarget, needsBuildContext, rebuildImage } from "./recovery-image.ts";
+import { alternateBackends, parseBackend, recoverStartup, type Backend, type RecoveryAction } from "./startup-recovery.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	type BashOperations,
@@ -53,7 +55,6 @@ const DEFAULT_GREP_LIMIT = 100;
 interface BootConfiguration {
 	vmm?: string;
 	kernel_path?: string;
-	root_disk?: { path?: string };
 }
 
 async function describeBoot(vm: VM): Promise<BootConfiguration | undefined> {
@@ -69,48 +70,28 @@ async function describeBoot(vm: VM): Promise<BootConfiguration | undefined> {
 	}
 }
 
-function quoteShell(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
+function bootImageDir(boot: BootConfiguration | undefined, explicitImage?: string): string | undefined {
+	// A writable root disk may be an overlay outside the asset directory.
+	return explicitImage ?? (boot?.kernel_path ? path.dirname(boot.kernel_path) : undefined);
 }
 
-async function krunRebuildAdvice(error: unknown, boot: BootConfiguration | undefined, configImage?: string): Promise<string | undefined> {
-	if (process.arch !== "x64" || boot?.vmm !== "krun" || !boot.kernel_path || !boot.root_disk?.path) return;
+async function rawKrunFailure(error: unknown, boot: BootConfiguration | undefined, imageDir: string | undefined, manifest: AssetManifest | null): Promise<boolean> {
+	if (process.arch !== "x64" || boot?.vmm !== "krun" || !boot.kernel_path || !imageDir) return false;
 	const message = String(error);
-	if (!/Kernel doesn't fit in RAM/i.test(message) &&
-		!(/\bSIGABRT\b/i.test(message) && /\bkrun:\s*fatal runtime error: failed to initiate panic\b/i.test(message))) return;
-
+	if (!/Kernel doesn't fit in RAM|\bkrun:\s*fatal runtime error: failed to initiate panic\b/i.test(message)) return false;
+	if (manifest?.config.arch !== "x86_64" || !manifest.assets.krunKernel ||
+		path.resolve(imageDir, manifest.assets.krunKernel) !== path.resolve(boot.kernel_path)) return false;
 	try {
-		const imageDir = path.dirname(boot.root_disk.path);
-		const manifest = loadAssetManifest(imageDir);
-		if (manifest?.config.arch !== "x86_64" || !manifest.assets.krunKernel ||
-			path.resolve(imageDir, manifest.assets.krunKernel) !== path.resolve(boot.kernel_path)) return;
-
 		const kernel = await fs.open(boot.kernel_path, "r");
 		try {
 			const header = Buffer.alloc(4);
 			const { bytesRead } = await kernel.read(header, 0, header.length, 0);
-			// A regular kernel without any recognized signature is passed as RAW by the runner.
-			if (bytesRead !== header.length || /^(?:4d5a|7f454c46|1f8b|425a68|28b52ffd)/.test(header.toString("hex"))) return;
+			return bytesRead === header.length && !/^(?:4d5a|7f454c46|1f8b|425a68|28b52ffd)/.test(header.toString("hex"));
 		} finally {
 			await kernel.close();
 		}
-
-		const builder = "npx --yes --package=@earendil-works/gondolin@0.15.0 gondolin build";
-		return [
-			"This x86-64 guest image has a raw krun kernel. Rebuild it with Gondolin 0.15.0 to get an ELF-wrapped kernel.",
-			"Run from the original build context if your image uses relative paths. Requires jq and the Gondolin build prerequisites.",
-			"",
-			'rebuild_dir=$(mktemp -d "$PWD/gondolin-rebuild.XXXXXX")',
-			`jq -e '.config' ${quoteShell(path.resolve(imageDir, "manifest.json"))} > "$rebuild_dir/build-config.json"`,
-			`${builder} --arch x86_64 --config "$rebuild_dir/build-config.json" --output "$rebuild_dir/assets"`,
-			`${builder} --verify "$rebuild_dir/assets"`,
-			"",
-			configImage
-				? 'Run printf "%s\\n" "$rebuild_dir/assets" and set image: in pi-gondolin-mount-config.yml to that path before restarting pi.'
-				: 'Start pi with GONDOLIN_GUEST_DIR="$rebuild_dir/assets" (add -e . if loading this checkout).',
-		].join("\n");
 	} catch {
-		return undefined;
+		return false;
 	}
 }
 
@@ -126,8 +107,6 @@ interface MountEntry {
 
 let additionalMounts: MountEntry[] = [];
 
-// Custom Gondolin image directory in use (from config `image` or GONDOLIN_GUEST_DIR); undefined = default image
-let activeImagePath: string | undefined;
 
 async function loadMountsConfig(
 	localCwd: string,
@@ -568,34 +547,22 @@ export default function (pi: ExtensionAPI) {
 	let vmStarting: Promise<VM> | undefined;
 	let startupFailure: { error: unknown } | undefined;
 	let shellPath = "/bin/sh";
+	let activeImagePath: string | undefined;
+	let activeBackend: Backend | undefined;
 
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
 		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${GUEST_WORKSPACE}`));
-
-		// Load additional mounts + optional custom image from pi-gondolin-mount-config.yml (host read, masked from guest)
 		const { mounts: loadedMounts, image: configImage, errors: mountErrors } = await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
-		for (const err of mountErrors) {
-			ctx?.ui.notify(`Gondolin mounts config: ${err}`, "warning");
-		}
-
-		// Custom image: config `image` wins, then GONDOLIN_GUEST_DIR env var, else Gondolin's default image
-		activeImagePath = configImage ?? process.env.GONDOLIN_GUEST_DIR ?? undefined;
-		if (activeImagePath) {
-			try {
-				await fs.access(path.join(activeImagePath, "manifest.json"));
-			} catch {
-				ctx?.ui.notify(
-					`Gondolin image: "${activeImagePath}" is not a valid build output (no manifest.json). Falling back to the default image.`,
-					"warning",
-				);
-				activeImagePath = undefined;
-			}
-		}
-
+		for (const err of mountErrors) ctx?.ui.notify(`Gondolin mounts config: ${err}`, "warning");
+		const configuredImage = configImage ?? process.env.GONDOLIN_GUEST_DIR;
+		const selectedImage = configuredImage ? path.resolve(localCwd, configuredImage) : undefined;
+		const preferredBackend = parseBackend(process.env.GONDOLIN_VMM);
+		type Instance = { vm: VM; shell: string; backend?: Backend; imageDir?: string };
 		let failedBoot: BootConfiguration | undefined;
-		async function bootVm(vmm?: "qemu"): Promise<VM> {
-			// Give each attempt fresh providers with the same image and mount restrictions.
+		const bootVm = async (backend?: Backend, imageDir = selectedImage, initial = false): Promise<Instance> => {
+			if (imageDir && !loadAssetManifest(imageDir)) throw new Error(`No valid image manifest in ${imageDir}.`);
+			// Every attempt gets fresh host providers with the same mount restrictions.
 			const mounts: Record<string, VirtualProvider> = {
 				[GUEST_WORKSPACE]: new ShadowProvider(new RealFSProvider(localCwd), {
 					shouldShadow: createShadowPathPredicate(MASKED_GUEST_FILES),
@@ -605,25 +572,21 @@ export default function (pi: ExtensionAPI) {
 				const provider = new RealFSProvider(mount.hostPath);
 				mounts[mount.guestPath] = mount.mode === "ro" ? new ReadonlyProvider(provider) : provider;
 			}
-
 			const created = await VM.create({
 				sessionLabel: `pi ${path.basename(localCwd)}`,
 				vfs: { mounts },
-				sandbox: {
-					...(activeImagePath ? { imagePath: activeImagePath } : {}),
-					...(vmm ? { vmm } : {}),
-				},
+				sandbox: { ...(imageDir && { imagePath: imageDir }), ...(backend && { vmm: backend }) },
 			});
 			try {
 				// VM.create only configures the VM; the first command triggers boot.
-				const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
-				if (bashProbe.exitCode !== 0) {
-					throw new Error(`Guest shell probe failed (exit ${bashProbe.exitCode}): ${bashProbe.stderr.trim()}`);
-				}
-				shellPath = bashProbe.stdout.trim() || "/bin/sh";
-				return created;
+				const probe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
+				if (probe.exitCode !== 0) throw new Error(`Guest shell probe failed (exit ${probe.exitCode}): ${probe.stderr.trim()}`);
+				const boot = await describeBoot(created);
+				return { vm: created, shell: probe.stdout.trim() || "/bin/sh",
+					backend: parseBackend(boot?.vmm) ?? backend ?? preferredBackend,
+					imageDir: bootImageDir(boot, imageDir) };
 			} catch (error) {
-				if (!vmm) failedBoot = await describeBoot(created);
+				if (initial) failedBoot = await describeBoot(created);
 				try {
 					await created.close();
 				} catch (closeError) {
@@ -631,50 +594,71 @@ export default function (pi: ExtensionAPI) {
 				}
 				throw error;
 			}
-		}
+		};
 
-		const preferredVmm = process.env.GONDOLIN_VMM?.trim().toLowerCase();
-		let created: VM;
+		let instance: Instance;
 		try {
-			created = await bootVm();
+			instance = await bootVm(undefined, selectedImage, true);
 		} catch (error) {
-			const advice = await krunRebuildAdvice(error, failedBoot, configImage);
 			const failure = `Gondolin startup failed: ${error}`;
-			const alreadyQemu = (failedBoot?.vmm ?? preferredVmm) === "qemu" ||
-				(!failedBoot?.vmm && /qemu/i.test(String(error)));
-			const canRetry = !preferredVmm && !alreadyQemu;
-			const manualQemu = "To opt in to QEMU on the next launch, prefix your pi command with GONDOLIN_VMM=qemu (requires QEMU).";
-			if (ctx?.mode !== "tui" || !ctx.hasUI) {
-				throw new Error([failure, advice, !alreadyQemu && manualQemu].filter(Boolean).join("\n\n"), { cause: error });
-			}
-
+			if (ctx?.mode !== "tui" || !ctx.hasUI) throw new Error(failure, { cause: error });
 			ctx.ui.notify(failure, "error");
-			if (advice) ctx.ui.notify(advice, "warning");
-			if (!canRetry) {
-				if (!alreadyQemu) ctx.ui.notify(manualQemu, "info");
-				throw error;
-			}
-			const retry = "Retry with QEMU for this session";
-			const choice = await ctx.ui.select("Gondolin startup failed (QEMU must be installed)", ["Stop without retrying", retry]);
-			if (choice !== retry) throw error;
-			ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", "Gondolin: retrying with QEMU"));
+			const failedBackend = parseBackend(failedBoot?.vmm) ?? preferredBackend;
+			const imageDir = bootImageDir(failedBoot, selectedImage);
+			let manifest: AssetManifest | null = null;
 			try {
-				created = await bootVm("qemu");
-			} catch (qemuError) {
-				throw new AggregateError(
-					[error, qemuError],
-					`Gondolin startup failed: ${error}. QEMU fallback failed: ${qemuError}`,
-				);
+				if (imageDir) manifest = loadAssetManifest(imageDir);
+			} catch { /* An unreadable manifest is not eligible for rebuild or Firecracker. */ }
+			const raw = await rawKrunFailure(error, failedBoot, imageDir, manifest);
+			if (raw) ctx.ui.notify("The failed x86-64 image has a raw krun kernel; rebuilt images use an ELF kernel.", "warning");
+			const actions: Partial<Record<RecoveryAction, () => Promise<Instance | undefined>>> = {};
+			if (imageDir && failedBackend) {
+				try {
+					const target = await getRebuildTarget(imageDir, selectedImage);
+					actions.rebuild = async () => {
+						const scope = target.kind === "shared" ? `shared default ${target.selector}` : target.imageDir;
+						if (!await ctx.ui.confirm("Rebuild Virtual Machine", `Replace ${scope} after the new image boots? Only continue if you trust the original build configuration and inputs.`)) return;
+						let configDir = localCwd;
+						if (needsBuildContext(target.manifest.config)) {
+							const input = await ctx.ui.input("Original host build context (directory)", localCwd);
+							if (!input?.trim()) return;
+							configDir = await fs.realpath(path.resolve(localCwd, input.trim()));
+							if (!(await fs.stat(configDir)).isDirectory()) throw new Error(`Not a build context directory: ${configDir}`);
+						}
+						return rebuildImage(target, {
+							configDir, requireElf: raw,
+							probe: async (dir) => { await (await bootVm(failedBackend, dir)).vm.close(); },
+							activate: (dir) => bootVm(failedBackend, dir),
+							close: (started) => started.vm.close(),
+							notify: (message) => ctx.ui.notify(message, "info"),
+						});
+					};
+				} catch (reason) {
+					ctx.ui.notify(`Rebuild unavailable: ${reason}`, "info");
+				}
+			} else {
+				ctx.ui.notify("Rebuild unavailable: could not identify the failed image and backend.", "info");
 			}
+			const backends = await alternateBackends(manifest, failedBackend);
+			if (!backends.length) ctx.ui.notify("No alternate backend passed the host and image checks.", "info");
+			for (const backend of backends) actions[backend] = async () => {
+				ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: retrying with ${backend}`));
+				return bootVm(backend, imageDir);
+			};
+			const recovered = await recoverStartup({
+				actions, select: (choices) => ctx.ui.select("Gondolin startup failed", choices),
+				report: (reason) => ctx.ui.notify(`Gondolin recovery failed: ${reason}`, "error"),
+			});
+			if (!recovered) throw new Error(failure, { cause: error });
+			instance = recovered;
 		}
-		vm = created;
-		ctx?.ui.setStatus(
-			"gondolin",
-			ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${GUEST_WORKSPACE})`),
-		);
-		const imageNote = activeImagePath ? ` Image: ${activeImagePath}.` : "";
-		ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${GUEST_WORKSPACE}.${imageNote}`, "info");
-		return created;
+		vm = instance.vm;
+		shellPath = instance.shell;
+		activeBackend = instance.backend;
+		activeImagePath = instance.imageDir;
+		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: ${vm.id.slice(0, 8)} (${GUEST_WORKSPACE})`));
+		ctx?.ui.notify(`Gondolin VM ready (${activeBackend ?? "backend unknown"}). ${localCwd} is mounted at ${GUEST_WORKSPACE}. Image: ${activeImagePath ?? "default"}.`, "info");
+		return vm;
 	}
 
 	async function ensureVm(ctx?: ExtensionContext): Promise<VM> {
@@ -696,7 +680,10 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await ensureVm(ctx);
 		} catch (error) {
-			if (ctx.mode === "tui") throw error;
+			if (ctx.mode === "tui" && ctx.hasUI) {
+				ctx.shutdown();
+				return;
+			}
 			// Pi catches event handler errors and can still send the prompt in headless modes.
 			// Write synchronously so the diagnostic survives exit, and leave stdout for pi.
 			writeSync(2, `${error instanceof Error ? error.message : String(error)}\n`);
@@ -704,6 +691,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("tool_call", () => {
+		if (!vm) return { block: true, reason: "Gondolin sandbox is not running." };
+	});
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const activeVm = vm;
 		vm = undefined;
@@ -728,6 +718,7 @@ export default function (pi: ExtensionAPI) {
 					`Host workspace: ${localCwd}`,
 					`Guest workspace: ${GUEST_WORKSPACE}`,
 					`Image: ${activeImagePath ?? "default"}`,
+					`Backend: ${activeBackend ?? "unknown"}`,
 					`Shell: ${shellPath}`,
 				].join("\n"),
 				"info",
