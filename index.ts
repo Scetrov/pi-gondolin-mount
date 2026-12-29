@@ -19,11 +19,11 @@
  *   - QEMU installed
  */
 
+import { writeSync } from "node:fs";
 import fs from "node:fs/promises";
-
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { ReadonlyProvider, RealFSProvider, ShadowProvider, createShadowPathPredicate, VirtualProvider, VM } from "@earendil-works/gondolin";
+import { ReadonlyProvider, RealFSProvider, ShadowProvider, createShadowPathPredicate, loadAssetManifest, VirtualProvider, VM } from "@earendil-works/gondolin";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	type BashOperations,
@@ -49,6 +49,70 @@ import {
 
 const GUEST_WORKSPACE = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
+
+interface BootConfiguration {
+	vmm?: string;
+	kernel_path?: string;
+	root_disk?: { path?: string };
+}
+
+async function describeBoot(vm: VM): Promise<BootConfiguration | undefined> {
+	// The pinned Gondolin version exposes this same inspection hook to --print-configure,
+	// but omits it from the public types. Recovery still works if the hook is unavailable.
+	const inspectable = vm as VM & {
+		describeNativeConfigure?(): Promise<{ configure: { vm: BootConfiguration } }>;
+	};
+	try {
+		return (await inspectable.describeNativeConfigure?.())?.configure.vm;
+	} catch {
+		return undefined;
+	}
+}
+
+function quoteShell(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+async function krunRebuildAdvice(error: unknown, boot: BootConfiguration | undefined, configImage?: string): Promise<string | undefined> {
+	if (process.arch !== "x64" || boot?.vmm !== "krun" || !boot.kernel_path || !boot.root_disk?.path) return;
+	const message = String(error);
+	if (!/Kernel doesn't fit in RAM/i.test(message) &&
+		!(/\bSIGABRT\b/i.test(message) && /\bkrun:\s*fatal runtime error: failed to initiate panic\b/i.test(message))) return;
+
+	try {
+		const imageDir = path.dirname(boot.root_disk.path);
+		const manifest = loadAssetManifest(imageDir);
+		if (manifest?.config.arch !== "x86_64" || !manifest.assets.krunKernel ||
+			path.resolve(imageDir, manifest.assets.krunKernel) !== path.resolve(boot.kernel_path)) return;
+
+		const kernel = await fs.open(boot.kernel_path, "r");
+		try {
+			const header = Buffer.alloc(4);
+			const { bytesRead } = await kernel.read(header, 0, header.length, 0);
+			// A regular kernel without any recognized signature is passed as RAW by the runner.
+			if (bytesRead !== header.length || /^(?:4d5a|7f454c46|1f8b|425a68|28b52ffd)/.test(header.toString("hex"))) return;
+		} finally {
+			await kernel.close();
+		}
+
+		const builder = "npx --yes --package=@earendil-works/gondolin@0.15.0 gondolin build";
+		return [
+			"This x86-64 guest image has a raw krun kernel. Rebuild it with Gondolin 0.15.0 to get an ELF-wrapped kernel.",
+			"Run from the original build context if your image uses relative paths. Requires jq and the Gondolin build prerequisites.",
+			"",
+			'rebuild_dir=$(mktemp -d "$PWD/gondolin-rebuild.XXXXXX")',
+			`jq -e '.config' ${quoteShell(path.resolve(imageDir, "manifest.json"))} > "$rebuild_dir/build-config.json"`,
+			`${builder} --arch x86_64 --config "$rebuild_dir/build-config.json" --output "$rebuild_dir/assets"`,
+			`${builder} --verify "$rebuild_dir/assets"`,
+			"",
+			configImage
+				? 'Run printf "%s\\n" "$rebuild_dir/assets" and set image: in pi-gondolin-mount-config.yml to that path before restarting pi.'
+				: 'Start pi with GONDOLIN_GUEST_DIR="$rebuild_dir/assets" (add -e . if loading this checkout).',
+		].join("\n");
+	} catch {
+		return undefined;
+	}
+}
 
 // Files masked from the VM filesystem (read from host before VM creation)
 const MASKED_GUEST_FILES = ["/pi-gondolin-mount-config.yml"];
@@ -502,6 +566,7 @@ export default function (pi: ExtensionAPI) {
 
 	let vm: VM | undefined;
 	let vmStarting: Promise<VM> | undefined;
+	let startupFailure: { error: unknown } | undefined;
 	let shellPath = "/bin/sh";
 
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
@@ -528,6 +593,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
+		let failedBoot: BootConfiguration | undefined;
 		async function bootVm(vmm?: "qemu"): Promise<VM> {
 			// Give each attempt fresh providers with the same image and mount restrictions.
 			const mounts: Record<string, VirtualProvider> = {
@@ -557,6 +623,7 @@ export default function (pi: ExtensionAPI) {
 				shellPath = bashProbe.stdout.trim() || "/bin/sh";
 				return created;
 			} catch (error) {
+				if (!vmm) failedBoot = await describeBoot(created);
 				try {
 					await created.close();
 				} catch (closeError) {
@@ -571,11 +638,26 @@ export default function (pi: ExtensionAPI) {
 		try {
 			created = await bootVm();
 		} catch (error) {
-			// An explicit GONDOLIN_VMM choice is honoured, and a failure that already came
-			// from QEMU (Gondolin's own fallback) would just repeat on a second attempt.
-			if (preferredVmm) throw error;
-			if (/qemu/i.test(String(error))) throw error;
-			ctx?.ui.notify(`Gondolin startup failed; retrying with QEMU: ${error}`, "warning");
+			const advice = await krunRebuildAdvice(error, failedBoot, configImage);
+			const failure = `Gondolin startup failed: ${error}`;
+			const alreadyQemu = (failedBoot?.vmm ?? preferredVmm) === "qemu" ||
+				(!failedBoot?.vmm && /qemu/i.test(String(error)));
+			const canRetry = !preferredVmm && !alreadyQemu;
+			const manualQemu = "To opt in to QEMU on the next launch, prefix your pi command with GONDOLIN_VMM=qemu (requires QEMU).";
+			if (ctx?.mode !== "tui" || !ctx.hasUI) {
+				throw new Error([failure, advice, !alreadyQemu && manualQemu].filter(Boolean).join("\n\n"), { cause: error });
+			}
+
+			ctx.ui.notify(failure, "error");
+			if (advice) ctx.ui.notify(advice, "warning");
+			if (!canRetry) {
+				if (!alreadyQemu) ctx.ui.notify(manualQemu, "info");
+				throw error;
+			}
+			const retry = "Retry with QEMU for this session";
+			const choice = await ctx.ui.select("Gondolin startup failed (QEMU must be installed)", ["Stop without retrying", retry]);
+			if (choice !== retry) throw error;
+			ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", "Gondolin: retrying with QEMU"));
 			try {
 				created = await bootVm("qemu");
 			} catch (qemuError) {
@@ -597,8 +679,13 @@ export default function (pi: ExtensionAPI) {
 
 	async function ensureVm(ctx?: ExtensionContext): Promise<VM> {
 		if (vm) return vm;
+		if (startupFailure) throw startupFailure.error;
 		if (!vmStarting) {
-			vmStarting = startVm(ctx).finally(() => {
+			vmStarting = startVm(ctx).catch((error) => {
+				startupFailure = { error };
+				ctx?.ui.setStatus("gondolin", undefined);
+				throw error;
+			}).finally(() => {
 				vmStarting = undefined;
 			});
 		}
@@ -606,13 +693,22 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
-		await ensureVm(ctx);
+		try {
+			await ensureVm(ctx);
+		} catch (error) {
+			if (ctx.mode === "tui") throw error;
+			// Pi catches event handler errors and can still send the prompt in headless modes.
+			// Write synchronously so the diagnostic survives exit, and leave stdout for pi.
+			writeSync(2, `${error instanceof Error ? error.message : String(error)}\n`);
+			process.exit(1);
+		}
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
+		startupFailure = undefined;
 		if (!activeVm) return;
 		ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Gondolin: stopping"));
 		try {

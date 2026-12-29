@@ -37,7 +37,11 @@ pi --model opus                     # pass pi options
 
 The current working directory is mounted at `/workspace` inside the VM. File changes under `/workspace` write through to the host; other guest filesystem changes are isolated to the VM and lost when the session ends.
 
-Gondolin uses krun by default where supported. With automatic backend selection or `GONDOLIN_VMM=krun`, a startup failure triggers one retry with QEMU (which must be installed), using the same guest image and mounts. Explicit selections of `qemu` or `firecracker` are not retried. The extension does not switch backends after startup.
+Gondolin uses krun by default where supported. If automatic selection fails on a backend other than QEMU, interactive pi offers one **Retry with QEMU for this session** choice using the same guest image and mounts. Declining or dismissing it stops sandbox startup for that session. Explicit `GONDOLIN_VMM` choices are never retried, and the extension does not switch backends after startup.
+
+Non-interactive pi prints the startup error to stderr and exits nonzero without retrying. To select QEMU up front, prefix your pi command with `GONDOLIN_VMM=qemu` (QEMU must be installed).
+
+If the error identifies an older x86-64 image with a raw krun kernel, pi shows commands to rebuild and verify that image with Gondolin 0.15.0 in a new directory. Run them from the original build context if the configuration uses relative paths. Then set `image:` in `pi-gondolin-mount-config.yml`, or set `GONDOLIN_GUEST_DIR` if there is no `image:` override, to the new asset directory before restarting pi. Retrying with QEMU does not change the image.
 
 ## Additional mounts
 
@@ -69,7 +73,7 @@ npx gondolin build --verify ./rust-assets
 npx gondolin exec --image ./rust-assets -- sh -lc "rustc --version && cargo --version"
 ```
 
-> Set `arch` in the config to match your host (`x86_64` or `aarch64`). Build outputs (`./*-assets/`) are gitignored. For `x86_64`, keep libkrunfw at `v5.5.0` with Gondolin 0.14.0: the builder does not recognize the archive layout used by newer releases.
+> Set `arch` in the config to match your host (`x86_64` or `aarch64`). Build outputs (`./*-assets/`) are gitignored. For `x86_64`, build with Gondolin 0.15.0 so the krun kernel is emitted as ELF.
 
 **Rolling your own:** copy `rust-image-config.json`, keep the default `rootfsPackages` (the sandbox helpers and the extension's `bash` probe depend on `bash`/`openssh`/etc.), and add your packages. Search [pkgs.alpinelinux.org](https://pkgs.alpinelinux.org/packages) for package names.
 
